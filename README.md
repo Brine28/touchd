@@ -1,19 +1,25 @@
 # touchd
 
 `touchd` is a small C userspace gesture daemon for Linux multitouch touchpads.
-A physical three-click sequence toggles a mode in which one-finger vertical
-motion generates high-resolution wheel events.
+It preserves normal pointer and multitouch behavior while adding a precise
+single-finger scroll strip along the right edge of the touchpad.
 
-## What's new in 0.3.0
+## What's new in 0.4.0
 
-- Generic device discovery: no fixed vendor/product ID and no fixed
-  `/dev/input/eventN` number.
-- Scans `/dev/input/event*` and identifies compatible touchpads from their
-  evdev capabilities and input properties.
-- `--list-devices` shows every compatible device and which one auto-discovery
-  would select.
-- Explicit `--device /dev/input/eventN` paths are also checked by capabilities,
-  not by a particular vendor/product ID.
+- Replaces the three-click mode toggle with automatic right-edge gesture
+  detection.
+- A one-finger gesture that starts inside the right-edge strip generates
+  high-resolution scroll events.
+- A one-finger gesture that starts outside the strip remains normal pointer
+  movement.
+- Two or more fingers are passed through to the virtual touchpad, including
+  pinch/zoom and the desktop's normal multitouch gesture handling.
+- If a second finger lands during edge scrolling, touchd hands the complete
+  active-contact snapshot to the virtual touchpad and keeps passthrough active
+  until all fingers have been lifted.
+- A physical pointer-button press in the edge strip hands the contact back to
+  normal pointer handling, so clicking/dragging takes precedence over scroll.
+- Adds `--edge-width-mm` to tune the right-edge strip.
 
 ## Device detection
 
@@ -29,38 +35,50 @@ Auto-discovery looks for a device with all of the following:
 
 Candidates with an explicit touchpad/trackpad/clickpad name and buttonpad
 properties receive a higher score. If two candidates have the same score, the
-lowest numeric event-node index wins. The number itself is discovered at
-runtime and is not stored in the configuration. The daemon's own virtual
-`touchd virtual touchpad` device is excluded from discovery.
+lowest numeric event-node index wins. The event number is discovered at runtime
+and is not stored in the configuration. The daemon's own virtual touchpad is
+excluded from discovery.
 
-This is deliberately a capability-based detector, not a universal detector
-for every pointing device. A device must expose the Type-B slot protocol and a
-physical `BTN_LEFT` click because touchd uses those events for gesture tracking
-and the three-click toggle. Touchscreens and ordinary mouse interfaces are
-rejected.
+This is a capability-based detector, not a universal detector for every
+pointing device. Devices without Type-B multitouch slots or a physical
+`BTN_LEFT` event are not currently supported. Touchscreens and ordinary mouse
+interfaces are rejected.
 
-## Current behavior (0.3.0)
+## Gesture behavior
 
-- Finds the best compatible multitouch touchpad under `/dev/input`, or accepts
-  an explicit compatible event-node path.
-- Creates a virtual copy of the physical touchpad using `/dev/uinput`.
-- Grabs the physical event node with `EVIOCGRAB` and relays the original event
-  frames to the virtual touchpad in normal mode.
-- Three short physical left-button clicks toggle single-finger scroll mode.
-- In scroll mode, touch/motion events are withheld from the virtual touchpad;
-  one active finger's vertical motion generates `REL_WHEEL_HI_RES` events,
-  plus legacy `REL_WHEEL` compatibility events at detent boundaries, on a
-  separate virtual wheel device. Physical pointer-button events continue to
-  work.
-- Stopping the daemon destroys the virtual devices and releases the physical
-  device grab.
+The gesture is classified when the first finger touches the pad and remains
+locked until all fingers are lifted:
 
-In scroll mode the pad is intentionally an exclusive scrolling surface:
-normal pointer movement and multi-finger gestures are suspended until the mode
-is toggled off. The three physical clicks are still forwarded to the desktop;
-they may therefore also be interpreted as a triple-click by the focused app.
-This avoids adding hundreds of milliseconds of latency to every ordinary
-physical click. A future version can offer optional click buffering/consumption.
+| Gesture | Behavior |
+| --- | --- |
+| One finger starts outside the right-edge strip | Normal pointer movement |
+| One finger starts inside the right-edge strip | Vertical high-resolution scrolling |
+| A second finger lands during edge scrolling | Hand off all active contacts; normal multitouch passthrough |
+| Two or more fingers | Normal multitouch passthrough, including pinch/zoom |
+| Physical pointer-button press during edge scrolling | Hand off to normal pointer/click handling |
+
+The default edge strip is 12 mm wide. If the device reports an X-axis
+resolution, touchd converts millimeters to axis units using that resolution. If
+resolution is unavailable, it estimates the strip as the same fraction of the
+axis range, assuming a 120 mm-wide pad. The strip is clamped to at most half the
+reported X-axis range.
+
+The gesture type is not changed merely because a finger later crosses the
+edge boundary. This prevents pointer motion from suddenly turning into scroll.
+A gesture that begins in the center remains a pointer gesture; a gesture that
+begins at the right edge remains an edge-scroll gesture unless another finger
+or a physical button causes a handoff.
+
+## Architecture
+
+- The physical event node is opened and grabbed with `EVIOCGRAB`.
+- A virtual copy of the touchpad is created through `/dev/uinput`.
+- Normal pointer and multitouch frames are relayed to the virtual touchpad.
+- Edge-scroll frames are withheld from the virtual touchpad and converted to
+  `REL_WHEEL_HI_RES` events on a separate virtual wheel device. Legacy
+  `REL_WHEEL` detents are also emitted for older consumers.
+- The physical event node is released and both virtual devices are destroyed
+  when touchd exits.
 
 ## Build
 
@@ -103,20 +121,20 @@ not depend on a saved event number. To select a specific compatible device:
 sudo ./touchd --device /dev/input/eventN --debug
 ```
 
-Replace `eventN` with a path shown by `--list-devices`. Press the physical
-touchpad button three times to toggle the mode. Press `Ctrl-C` to stop. The
-daemon releases its grab and removes both virtual devices.
+Replace `eventN` with a path shown by `--list-devices`. Press `Ctrl-C` to stop.
+The daemon releases its grab and removes both virtual devices.
 
 Scroll tuning:
 
 ```sh
 sudo ./touchd --scroll-scale 2.0
 sudo ./touchd --scroll-scale 4.0 --natural-scroll
+sudo ./touchd --edge-width-mm 10
 ```
 
 `--scroll-scale` accepts values from 0.05 to 50.0. Lower values produce slower
-scrolling. Conventional direction is the default; `--natural-scroll` reverses
-it.
+scrolling. `--edge-width-mm` accepts 2 through 30 mm and defaults to 12 mm.
+Conventional direction is the default; `--natural-scroll` reverses it.
 
 ## Install systemd unit
 
@@ -140,9 +158,8 @@ same time. Only one process can hold the `EVIOCGRAB` on the physical touchpad.
 
 ## Safety notes
 
-- This is an experimental first daemon, not a polished replacement for
-  libinput. Test it from a terminal and keep an external mouse or keyboard
-  available.
+- This is an experimental daemon, not a replacement for libinput. Test it from
+  a terminal and keep an external mouse or keyboard available.
 - Auto-discovery runs at process startup; it does not dynamically switch
   devices while running. If the selected device disappears, touchd exits and
   systemd's `Restart=on-failure` can start it again and repeat discovery.
@@ -150,10 +167,9 @@ same time. Only one process can hold the `EVIOCGRAB` on the physical touchpad.
   file descriptor closes. The virtual devices are destroyed during normal
   shutdown; after a forced kill, the kernel also destroys them when their
   uinput file descriptors close.
-- Devices without Type-B multitouch slots or a physical `BTN_LEFT` event are
-  not currently supported by the gesture detector.
-- Multi-finger gestures are not passed through while single-finger scroll mode
-  is on. Toggle back to normal mode with another three-click sequence.
+- The first-contact edge classification intentionally stays fixed until all
+  contacts end. This avoids sudden changes between pointer and scrolling.
+- Keep an external pointing device available while testing a new version.
 
 ## License
 

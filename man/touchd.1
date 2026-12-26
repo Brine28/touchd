@@ -1,4 +1,4 @@
-.TH TOUCHD 1 "December 2026" "touchd 0.3.0" "User Commands"
+.TH TOUCHD 1 "December 2026" "touchd 0.4.0" "User Commands"
 .SH NAME
 touchd \- userspace multitouch touchpad gesture daemon
 .SH SYNOPSIS
@@ -7,20 +7,22 @@ touchd \- userspace multitouch touchpad gesture daemon
 .SH DESCRIPTION
 .B touchd
 scans Linux evdev nodes for a compatible multitouch touchpad, creates a
-virtual copy, grabs the physical evdev device, and relays its events. The
-scanner does not rely on a fixed vendor/product ID or event-node number. Three
-short physical left-button clicks toggle a mode in which one-finger vertical
-movement generates high-resolution wheel events through a separate virtual
-input device.
+virtual copy, grabs the physical evdev device, and relays normal pointer and
+multitouch events. A one-finger gesture that starts in a configurable strip at
+the right edge is converted to high-resolution wheel events through a separate
+virtual input device. Gestures that start elsewhere remain normal pointer
+movement. Multi-finger gestures are passed through, including pinch/zoom.
 .PP
-Auto-detection requires Type-B multitouch slot and coordinate axes, BTN_TOUCH,
-BTN_LEFT, and suitable pointer/buttonpad properties or a touchpad-like device
-name. Direct touchscreens and pointing sticks are excluded. Use --list-devices
-to inspect matching candidates.
+If a second finger lands during edge scrolling, touchd restores all active
+contacts to the virtual touchpad and keeps multitouch passthrough active until
+all fingers are lifted. A physical pointer-button press in the edge strip also
+hands the contact back to normal pointer handling.
 .PP
-In scroll mode, touch and pointer-motion events are withheld. Physical pointer
-buttons continue to work. Multi-finger gestures are suspended until the mode
-is toggled off. The three clicks themselves are also forwarded to the desktop.
+Auto-detection does not rely on a fixed vendor/product ID or event-node number.
+It requires Type-B multitouch slot and coordinate axes, BTN_TOUCH, BTN_LEFT,
+and suitable pointer/buttonpad properties or a touchpad-like device name.
+Direct touchscreens and pointing sticks are excluded. Use --list-devices to
+inspect matching candidates.
 .SH OPTIONS
 .TP
 .BI --device " PATH"
@@ -33,6 +35,10 @@ List compatible touchpads and show which candidate auto-detection would select.
 .BI --scroll-scale " N"
 High-resolution scroll units per ABS_MT_POSITION_Y coordinate unit. The default
 is 3.0; accepted range is 0.05 through 50.0.
+.TP
+.BI --edge-width-mm " N"
+Width of the right-edge scroll strip in millimeters. The default is 12.0 mm;
+accepted range is 2 through 30 mm.
 .TP
 .B --natural-scroll
 Reverse the conventional scrolling direction.

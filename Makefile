@@ -10,9 +10,16 @@ all: touchd
 check: touchd
 	./touchd --version
 	./touchd --help >/dev/null
+	./touchd --edge-width-mm 12 --version >/dev/null
+	@if ./touchd --edge-width-mm 1 --help >/dev/null 2>&1; then \
+		echo "check: rejected edge width 1 mm" >&2; exit 1; \
+	fi
+	@if ./touchd --edge-width-mm 31 --help >/dev/null 2>&1; then \
+		echo "check: rejected edge width 31 mm" >&2; exit 1; \
+	fi
 
 touchd: src/touchd.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -std=c17 -D_FORTIFY_SOURCE=2 -o $@ $<
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -std=c17 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -o $@ $<
 
 clean:
 	rm -f touchd

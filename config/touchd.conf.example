@@ -1,11 +1,14 @@
-# touchd 0.3.0 settings (documentary example; current CLI/systemd unit carries options)
-# Auto-detection scans /dev/input/event* and checks multitouch/click capabilities.
-# A fixed event number is not required.
+# touchd 0.4.0 settings (documentary example; CLI/systemd currently carry options)
+# Auto-detection scans /dev/input/event* and checks multitouch capabilities.
 device=auto
+
+# Width of the single-finger scroll strip at the RIGHT edge, in millimeters.
+edge=right
+edge_width_mm=12.0
 
 # REL_WHEEL_HI_RES units generated per ABS_MT_POSITION_Y coordinate unit.
 # Increase for faster scrolling; decrease for slower scrolling.
 scroll_scale=3.0
 
-# Conventional scrolling is the default. Uncomment for natural scrolling.
-# natural_scroll=true
+# Conventional scrolling is the default. Set true to reverse direction.
+natural_scroll=false

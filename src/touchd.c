@@ -18,11 +18,9 @@
 #include <time.h>
 #include <unistd.h>
 
-#define TOUCHD_VERSION "0.3.0"
+#define TOUCHD_VERSION "0.4.0"
 #define DEFAULT_SCROLL_SCALE 3.0
-#define MAX_CLICK_HOLD_NS (250ULL * 1000000ULL)
-#define MAX_CLICK_GAP_NS  (350ULL * 1000000ULL)
-#define MAX_CLICK_WINDOW_NS (650ULL * 1000000ULL)
+#define DEFAULT_EDGE_WIDTH_MM 12.0
 #define MAX_FRAME_EVENTS 256
 #define MAX_MT_SLOTS 64
 #define READ_BATCH_EVENTS 64
@@ -41,17 +39,17 @@ struct mt_slot {
     bool have_y;
 };
 
-struct click_detector {
-    bool button_down;
-    uint64_t press_ns;
-    uint64_t sequence_start_ns;
-    uint64_t last_release_ns;
-    unsigned int click_count;
+enum gesture_mode {
+    GESTURE_IDLE,
+    GESTURE_POINTER,
+    GESTURE_EDGE_SCROLL,
+    GESTURE_MULTITOUCH,
 };
 
 struct options {
     const char *device;
     double scroll_scale;
+    double edge_width_mm;
     bool natural_scroll;
     bool debug;
     bool list_devices;
@@ -65,21 +63,23 @@ struct touchd {
     char source_name[256];
     struct input_id source_id;
     struct input_absinfo slot_info;
+    struct input_absinfo x_info;
     int slot_min;
     int slot_max;
     int current_slot;
+    int edge_width_units;
+    int edge_threshold;
     struct mt_slot slots[MAX_MT_SLOTS];
-    bool scroll_mode;
+    enum gesture_mode gesture_mode;
     bool scroll_anchor_valid;
     int scroll_anchor_y;
     int scroll_anchor_id;
-    bool toggle_pending;
     double wheel_remainder;
     int legacy_wheel_accum;
     double scroll_scale;
+    double edge_width_mm;
     bool natural_scroll;
     bool debug;
-    struct click_detector clicks;
 };
 
 static void on_signal(int signo)
@@ -88,13 +88,7 @@ static void on_signal(int signo)
     g_running = 0;
 }
 
-static uint64_t monotonic_ns(void)
-{
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
-        return 0;
-    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-}
+
 
 static bool bit_is_set(const unsigned long *bits, unsigned int bit)
 {
@@ -120,6 +114,7 @@ static void usage(FILE *stream, const char *argv0)
         "Options:\n"
         "  --device PATH       evdev node, or 'auto' (default: auto)\n"
         "  --scroll-scale N    high-resolution scroll units per ABS unit (default: %.1f)\n"
+        "  --edge-width-mm N   right-edge scroll zone width in mm (default: %.1f)\n"
         "  --natural-scroll    reverse the conventional scroll direction\n"
         "  --debug             print diagnostic messages\n"
         "  --list-devices      list compatible touchpads and exit\n"
@@ -127,7 +122,7 @@ static void usage(FILE *stream, const char *argv0)
         "  --help              show this help\n\n"
         "Auto-discovery scans /dev/input/event* and selects a device by its\n"
         "multitouch axes, touch/button capabilities, and input properties.\n",
-        TOUCHD_VERSION, argv0, DEFAULT_SCROLL_SCALE);
+        TOUCHD_VERSION, argv0, DEFAULT_SCROLL_SCALE, DEFAULT_EDGE_WIDTH_MM);
 }
 
 static int parse_options(int argc, char **argv, struct options *opts)
@@ -135,6 +130,7 @@ static int parse_options(int argc, char **argv, struct options *opts)
     *opts = (struct options) {
         .device = "auto",
         .scroll_scale = DEFAULT_SCROLL_SCALE,
+        .edge_width_mm = DEFAULT_EDGE_WIDTH_MM,
         .natural_scroll = false,
         .debug = false,
         .list_devices = false,
@@ -151,6 +147,16 @@ static int parse_options(int argc, char **argv, struct options *opts)
             opts->debug = true;
         } else if (strcmp(argv[i], "--list-devices") == 0) {
             opts->list_devices = true;
+        } else if (strcmp(argv[i], "--edge-width-mm") == 0 && i + 1 < argc) {
+            char *end = NULL;
+            errno = 0;
+            double value = strtod(argv[++i], &end);
+            if (errno != 0 || end == argv[i] || *end != '\0' || !isfinite(value) ||
+                value < 2.0 || value > 30.0) {
+                fprintf(stderr, "touchd: invalid --edge-width-mm (expected 2..30)\n");
+                return -1;
+            }
+            opts->edge_width_mm = value;
         } else if (strcmp(argv[i], "--natural-scroll") == 0) {
             opts->natural_scroll = true;
         } else if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) {
@@ -662,83 +668,42 @@ static void emit_restored_contacts(struct touchd *td)
     (void)write_events(td->touch_uinput_fd, out, n);
 }
 
-static void toggle_scroll_mode(struct touchd *td)
+
+
+/* Withheld frames leave the virtual device with old slot values, and the
+ * kernel only resends changes, so copy positions and the current slot over. */
+static int emit_slot_state(struct touchd *td)
 {
-    td->scroll_mode = !td->scroll_mode;
-    td->scroll_anchor_valid = false;
-    td->wheel_remainder = 0.0;
-    td->legacy_wheel_accum = 0;
-    if (td->scroll_mode) {
-        emit_cancelled_contacts(td);
-        fprintf(stdout, "touchd: single-finger scroll mode ON\n");
-    } else {
-        emit_restored_contacts(td);
-        fprintf(stdout, "touchd: single-finger scroll mode OFF\n");
+    struct input_event out[(MAX_MT_SLOTS * 3) + 2];
+    size_t n = 0;
+
+    for (int slot = td->slot_min; slot <= td->slot_max; slot++) {
+        const struct mt_slot *s = &td->slots[slot - td->slot_min];
+        out[n++] = make_event(EV_ABS, ABS_MT_SLOT, slot);
+        if (s->have_x)
+            out[n++] = make_event(EV_ABS, ABS_MT_POSITION_X, s->x);
+        if (s->have_y)
+            out[n++] = make_event(EV_ABS, ABS_MT_POSITION_Y, s->y);
     }
-    fflush(stdout);
+    out[n++] = make_event(EV_ABS, ABS_MT_SLOT, td->current_slot);
+    out[n++] = make_event(EV_SYN, SYN_REPORT, 0);
+    return write_events(td->touch_uinput_fd, out, n);
 }
 
-static void reset_click_sequence(struct click_detector *cd)
-{
-    cd->click_count = 0;
-    cd->sequence_start_ns = 0;
-    cd->last_release_ns = 0;
-}
-
-static void process_click(struct touchd *td, const struct input_event *ev)
-{
-    struct click_detector *cd = &td->clicks;
-    uint64_t now = monotonic_ns();
-
-    if (ev->value == 1) {
-        if (cd->button_down)
-            return;
-        if (cd->click_count != 0 &&
-            (now < cd->last_release_ns || now - cd->last_release_ns > MAX_CLICK_GAP_NS ||
-             now < cd->sequence_start_ns || now - cd->sequence_start_ns > MAX_CLICK_WINDOW_NS))
-            reset_click_sequence(cd);
-        if (cd->click_count == 0)
-            cd->sequence_start_ns = now;
-        cd->button_down = true;
-        cd->press_ns = now;
-    } else if (ev->value == 0 && cd->button_down) {
-        cd->button_down = false;
-        if (now < cd->press_ns || now - cd->press_ns > MAX_CLICK_HOLD_NS) {
-            if (td->debug)
-                fprintf(stderr, "touchd: debug: long click ignored\n");
-            reset_click_sequence(cd);
-            return;
-        }
-        if (cd->click_count == 0)
-            cd->sequence_start_ns = cd->press_ns;
-        cd->click_count++;
-        cd->last_release_ns = now;
-        if (td->debug)
-            fprintf(stderr, "touchd: debug: short click %u/3\n", cd->click_count);
-        if (cd->click_count == 3) {
-            if (now >= cd->sequence_start_ns &&
-                now - cd->sequence_start_ns <= MAX_CLICK_WINDOW_NS)
-                td->toggle_pending = true;
-            reset_click_sequence(cd);
-        }
-    }
-}
-
-static int active_slot_count(const struct touchd *td, int *single_y, int *single_id,
-                             bool *single_y_valid)
+static int active_slot_count(const struct touchd *td, const struct mt_slot **single)
 {
     int count = 0;
-    *single_y_valid = false;
+    *single = NULL;
+
     for (int slot = td->slot_min; slot <= td->slot_max; slot++) {
         const struct mt_slot *s = &td->slots[slot - td->slot_min];
         if (!s->active)
             continue;
         count++;
-        if (count == 1 && s->have_y) {
-            *single_y = s->y;
-            *single_id = s->tracking_id;
-            *single_y_valid = true;
-        }
+        if (count == 1)
+            *single = s;
+        else
+            *single = NULL;
     }
     return count;
 }
@@ -771,6 +736,65 @@ static void update_touch_state(struct touchd *td, const struct input_event *ev)
 static bool is_pointer_button(const struct input_event *ev)
 {
     return ev->type == EV_KEY && ev->code >= BTN_MOUSE && ev->code <= BTN_TASK;
+}
+
+static int emit_scroll(struct touchd *td, int delta_y);
+
+static bool frame_has_pointer_button_press(const struct input_event *frame, size_t count)
+{
+    for (size_t i = 0; i < count; i++)
+        if (is_pointer_button(&frame[i]) && frame[i].value > 0)
+            return true;
+    return false;
+}
+
+static int forward_pointer_buttons(struct touchd *td,
+                                   const struct input_event *frame, size_t count)
+{
+    struct input_event buttons[MAX_FRAME_EVENTS + 1];
+    size_t n = 0;
+
+    for (size_t i = 0; i < count; i++)
+        if (is_pointer_button(&frame[i]))
+            buttons[n++] = frame[i];
+
+    if (n == 0)
+        return 0;
+    buttons[n++] = make_event(EV_SYN, SYN_REPORT, 0);
+    return write_events(td->touch_uinput_fd, buttons, n);
+}
+
+static bool is_right_edge_contact(const struct touchd *td,
+                                  const struct mt_slot *slot)
+{
+    return slot != NULL && slot->have_x && slot->x >= td->edge_threshold;
+}
+
+static void reset_scroll_accumulator(struct touchd *td)
+{
+    td->scroll_anchor_valid = false;
+    td->scroll_anchor_id = -1;
+    td->wheel_remainder = 0.0;
+    td->legacy_wheel_accum = 0;
+}
+
+static int process_edge_scroll(struct touchd *td, const struct mt_slot *single)
+{
+    if (single == NULL || !single->have_y) {
+        td->scroll_anchor_valid = false;
+        return 0;
+    }
+
+    if (td->scroll_anchor_valid && td->scroll_anchor_id == single->tracking_id) {
+        int delta = single->y - td->scroll_anchor_y;
+        if (emit_scroll(td, delta) < 0)
+            return -1;
+    }
+
+    td->scroll_anchor_y = single->y;
+    td->scroll_anchor_id = single->tracking_id;
+    td->scroll_anchor_valid = true;
+    return 0;
 }
 
 static int emit_scroll(struct touchd *td, int delta_y)
@@ -806,67 +830,153 @@ static int emit_scroll(struct touchd *td, int delta_y)
     return 0;
 }
 
-static int process_scroll_frame(struct touchd *td, const struct input_event *frame,
-                                size_t count, bool had_pointer_button)
+static int process_frame(struct touchd *td, struct input_event *frame, size_t count)
 {
-    /* In scroll mode the pad becomes an exclusive one-finger scroll surface.
-     * Physical click buttons continue to work; touch/motion events are withheld. */
-    if (had_pointer_button) {
-        struct input_event buttons[MAX_FRAME_EVENTS + 1];
-        size_t n = 0;
-        for (size_t i = 0; i < count; i++)
-            if (is_pointer_button(&frame[i]))
-                buttons[n++] = frame[i];
-        buttons[n++] = make_event(EV_SYN, SYN_REPORT, 0);
-        if (write_events(td->touch_uinput_fd, buttons, n) < 0)
-            return -1;
+    bool button_pressed = frame_has_pointer_button_press(frame, count);
+
+    for (size_t i = 0; i < count; i++)
+        update_touch_state(td, &frame[i]);
+
+    const struct mt_slot *single = NULL;
+    int fingers = active_slot_count(td, &single);
+
+    switch (td->gesture_mode) {
+    case GESTURE_IDLE:
+        if (fingers == 0)
+            return write_events(td->touch_uinput_fd, frame, count);
+
+        if (fingers > 1) {
+            td->gesture_mode = GESTURE_MULTITOUCH;
+            return write_events(td->touch_uinput_fd, frame, count);
+        }
+
+        /* A click on the edge should remain a normal click/drag interaction. */
+        if (button_pressed || !is_right_edge_contact(td, single)) {
+            td->gesture_mode = GESTURE_POINTER;
+            return write_events(td->touch_uinput_fd, frame, count);
+        }
+
+        td->gesture_mode = GESTURE_EDGE_SCROLL;
+        reset_scroll_accumulator(td);
+        if (td->debug)
+            fprintf(stderr, "touchd: debug: right-edge scroll gesture started\n");
+        return forward_pointer_buttons(td, frame, count);
+
+    case GESTURE_POINTER:
+        if (fingers == 0)
+            td->gesture_mode = GESTURE_IDLE;
+        else if (fingers > 1)
+            td->gesture_mode = GESTURE_MULTITOUCH;
+        return write_events(td->touch_uinput_fd, frame, count);
+
+    case GESTURE_MULTITOUCH:
+        if (fingers == 0)
+            td->gesture_mode = GESTURE_IDLE;
+        return write_events(td->touch_uinput_fd, frame, count);
+
+    case GESTURE_EDGE_SCROLL:
+        if (fingers == 0) {
+            td->gesture_mode = GESTURE_IDLE;
+            reset_scroll_accumulator(td);
+            if (td->debug)
+                fprintf(stderr, "touchd: debug: right-edge scroll gesture ended\n");
+            if (emit_slot_state(td) < 0)
+                return -1;
+            return forward_pointer_buttons(td, frame, count);
+        }
+
+        /* A second finger hands the complete live contact snapshot to libinput.
+         * Stay in passthrough mode until every finger has been lifted, so a
+         * two-finger gesture never turns into a surprise one-finger scroll. */
+        if (fingers > 1) {
+            td->gesture_mode = GESTURE_MULTITOUCH;
+            reset_scroll_accumulator(td);
+            emit_restored_contacts(td);
+            return forward_pointer_buttons(td, frame, count);
+        }
+
+        /* A physical click in the edge zone takes precedence over scrolling. */
+        if (button_pressed) {
+            td->gesture_mode = GESTURE_POINTER;
+            reset_scroll_accumulator(td);
+            emit_restored_contacts(td);
+            return forward_pointer_buttons(td, frame, count);
+        }
+
+        return process_edge_scroll(td, single);
     }
 
-    int y = 0;
-    int id = -1;
-    bool y_valid = false;
-    int fingers = active_slot_count(td, &y, &id, &y_valid);
-    bool left_button_down = td->clicks.button_down;
-    if (fingers == 1 && y_valid && !left_button_down) {
-        if (td->scroll_anchor_valid && td->scroll_anchor_id == id) {
-            int delta = y - td->scroll_anchor_y;
-            if (emit_scroll(td, delta) < 0)
-                return -1;
+    return write_events(td->touch_uinput_fd, frame, count);
+}
+
+static void restore_gesture_after_resync(struct touchd *td)
+{
+    const struct mt_slot *single = NULL;
+    int fingers = active_slot_count(td, &single);
+
+    td->gesture_mode = GESTURE_IDLE;
+    reset_scroll_accumulator(td);
+
+    if (fingers == 1 && is_right_edge_contact(td, single)) {
+        td->gesture_mode = GESTURE_EDGE_SCROLL;
+        if (single->have_y) {
+            td->scroll_anchor_y = single->y;
+            td->scroll_anchor_id = single->tracking_id;
+            td->scroll_anchor_valid = true;
         }
-        td->scroll_anchor_y = y;
-        td->scroll_anchor_id = id;
-        td->scroll_anchor_valid = true;
+        return;
+    }
+
+    if (fingers == 1)
+        td->gesture_mode = GESTURE_POINTER;
+    else if (fingers > 1)
+        td->gesture_mode = GESTURE_MULTITOUCH;
+
+    if (fingers > 0)
+        emit_restored_contacts(td);
+}
+
+static int configure_edge_zone(struct touchd *td)
+{
+    int range = td->x_info.maximum - td->x_info.minimum + 1;
+    if (range < 2) {
+        errno = ERANGE;
+        return -1;
+    }
+
+    double width_units;
+    if (td->x_info.resolution > 0) {
+        width_units = td->edge_width_mm * (double)td->x_info.resolution;
     } else {
-        td->scroll_anchor_valid = false;
-        td->wheel_remainder = 0.0;
+        /* A missing axis resolution is common.  Approximate 120 mm as the
+         * physical width and preserve the requested width as a fraction. */
+        width_units = (double)range * (td->edge_width_mm / 120.0);
+    }
+
+    double max_width = (double)range / 2.0;
+    if (width_units > max_width)
+        width_units = max_width;
+    if (width_units < 1.0)
+        width_units = 1.0;
+
+    td->edge_width_units = (int)(width_units + 0.5);
+    if (td->edge_width_units >= range)
+        td->edge_width_units = range / 2;
+    td->edge_threshold = td->x_info.maximum - td->edge_width_units + 1;
+    if (td->debug) {
+        fprintf(stderr,
+                "touchd: debug: right-edge zone x=%d..%d (%d axis units, %.1f mm)\n",
+                td->edge_threshold, td->x_info.maximum,
+                td->edge_width_units, td->edge_width_mm);
     }
     return 0;
 }
 
-static int process_frame(struct touchd *td, struct input_event *frame, size_t count)
+static void initialize_gesture_state(struct touchd *td)
 {
-    bool had_pointer_button = false;
-
-    for (size_t i = 0; i < count; i++) {
-        const struct input_event *ev = &frame[i];
-        if (ev->type == EV_KEY && ev->code == BTN_LEFT)
-            process_click(td, ev);
-        update_touch_state(td, ev);
-        if (is_pointer_button(ev))
-            had_pointer_button = true;
-    }
-
-    int result = td->scroll_mode
-        ? process_scroll_frame(td, frame, count, had_pointer_button)
-        : write_events(td->touch_uinput_fd, frame, count);
-
-    /* Toggle only after the whole frame has been applied and forwarded. */
-    if (result == 0 && td->toggle_pending) {
-        td->toggle_pending = false;
-        toggle_scroll_mode(td);
-    }
-    return result;
+    restore_gesture_after_resync(td);
 }
+
 
 static int synchronize_slots(struct touchd *td)
 {
@@ -913,8 +1023,8 @@ static void begin_resync(struct touchd *td)
         td->slots[s].active = false;
         td->slots[s].tracking_id = -1;
     }
-    td->scroll_anchor_valid = false;
-    td->toggle_pending = false;
+    td->gesture_mode = GESTURE_IDLE;
+    reset_scroll_accumulator(td);
 }
 
 /* Lost events may include a button release, so read the real button state. */
@@ -930,9 +1040,6 @@ static int synchronize_buttons(struct touchd *td)
         out[n++] = make_event(EV_KEY, code, bit_is_set(keys, code) ? 1 : 0);
     out[n++] = make_event(EV_SYN, SYN_REPORT, 0);
 
-    reset_click_sequence(&td->clicks);
-    td->clicks.button_down = bit_is_set(keys, BTN_LEFT);
-    td->clicks.press_ns = 0; /* a press held across the gap never counts */
     return write_events(td->touch_uinput_fd, out, n);
 }
 
@@ -962,8 +1069,10 @@ static int run_daemon(struct touchd *td, const struct options *opts)
     td->touch_uinput_fd = -1;
     td->wheel_uinput_fd = -1;
     td->scroll_scale = opts->scroll_scale;
+    td->edge_width_mm = opts->edge_width_mm;
     td->natural_scroll = opts->natural_scroll;
     td->debug = opts->debug;
+    td->gesture_mode = GESTURE_IDLE;
 
     int detection_score = 0;
     if (open_source(td, opts->device, &detection_score) < 0) {
@@ -983,9 +1092,19 @@ static int run_daemon(struct touchd *td, const struct options *opts)
     }
     td->slot_min = td->slot_info.minimum;
     td->slot_max = td->slot_info.maximum;
+    if (ioctl(td->source_fd, EVIOCGABS(ABS_MT_POSITION_X), &td->x_info) < 0) {
+        log_errno("querying multitouch X axis");
+        cleanup(td, false);
+        return EXIT_FAILURE;
+    }
     if (td->slot_max < td->slot_min ||
         td->slot_max - td->slot_min + 1 > MAX_MT_SLOTS) {
         fprintf(stderr, "touchd: unsupported slot range %d..%d\n", td->slot_min, td->slot_max);
+        cleanup(td, false);
+        return EXIT_FAILURE;
+    }
+    if (configure_edge_zone(td) < 0) {
+        log_errno("calculating right-edge scroll zone");
         cleanup(td, false);
         return EXIT_FAILURE;
     }
@@ -1016,6 +1135,7 @@ static int run_daemon(struct touchd *td, const struct options *opts)
         cleanup(td, grabbed);
         return EXIT_FAILURE;
     }
+    initialize_gesture_state(td);
 
     fprintf(stdout, "touchd %s: active\n", TOUCHD_VERSION);
     fprintf(stdout, "touchd: physical device: %s (%s)\n", td->source_name, td->source_path);
@@ -1024,7 +1144,8 @@ static int run_daemon(struct touchd *td, const struct options *opts)
                 detection_score);
     debug_log(td, "physical device grabbed; input events are routed through uinput");
     fprintf(stdout, "touchd: virtual touchpad and scroll wheel created\n");
-    fprintf(stdout, "touchd: triple physical click toggles single-finger scroll mode\n");
+    fprintf(stdout, "touchd: right-edge single-finger scrolling enabled (%.1f mm zone)\n",
+            td->edge_width_mm);
     fprintf(stdout, "touchd: scroll scale %.2f, natural scrolling %s\n",
             td->scroll_scale, td->natural_scroll ? "enabled" : "disabled");
     fprintf(stdout, "touchd: press Ctrl-C or stop the systemd service to exit\n");
@@ -1088,8 +1209,8 @@ static int run_daemon(struct touchd *td, const struct options *opts)
                         log_errno("resynchronizing touchpad state");
                         result = EXIT_FAILURE;
                         g_running = 0;
-                    } else if (!td->scroll_mode) {
-                        emit_restored_contacts(td);
+                    } else {
+                        restore_gesture_after_resync(td);
                     }
                 }
                 continue;
