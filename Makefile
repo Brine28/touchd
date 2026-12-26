@@ -1,0 +1,32 @@
+CC ?= cc
+CFLAGS ?= -O2 -pipe
+CPPFLAGS ?=
+WARNINGS = -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -Werror
+
+.PHONY: all clean check install uninstall
+
+all: touchd
+
+check: touchd
+	./touchd --version
+	./touchd --help >/dev/null
+
+touchd: src/touchd.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -std=c17 -D_FORTIFY_SOURCE=2 -o $@ $<
+
+clean:
+	rm -f touchd
+
+install: touchd
+	install -Dm755 touchd $(DESTDIR)/usr/local/bin/touchd
+	install -Dm644 systemd/touchd.service $(DESTDIR)/etc/systemd/system/touchd.service
+	install -Dm644 systemd/60-touchd-modules.conf $(DESTDIR)/etc/modules-load.d/60-touchd.conf
+	install -Dm644 config/touchd.conf.example $(DESTDIR)/etc/touchd/touchd.conf.example
+	install -Dm644 man/touchd.1 $(DESTDIR)/usr/local/share/man/man1/touchd.1
+
+uninstall:
+	rm -f $(DESTDIR)/usr/local/bin/touchd
+	rm -f $(DESTDIR)/etc/systemd/system/touchd.service
+	rm -f $(DESTDIR)/etc/modules-load.d/60-touchd.conf
+	rm -f $(DESTDIR)/etc/touchd/touchd.conf.example
+	rm -f $(DESTDIR)/usr/local/share/man/man1/touchd.1

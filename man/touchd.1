@@ -1,0 +1,47 @@
+.TH TOUCHD 1 "December 2026" "touchd 0.2.0" "User Commands"
+.SH NAME
+touchd \- userspace Synaptics touchpad gesture daemon
+.SH SYNOPSIS
+.B touchd
+.RI [ options ]
+.SH DESCRIPTION
+.B touchd
+creates a virtual copy of a Synaptics 06cb:ce7d touchpad, grabs the physical
+evdev device, and relays its events. Three short physical left-button clicks
+toggle a mode in which one-finger vertical movement generates high-resolution
+wheel events through a separate virtual input device.
+.PP
+In scroll mode, touch and pointer-motion events are withheld. Physical pointer
+buttons continue to work. Multi-finger gestures are suspended until the mode is
+toggled off. The three clicks themselves are also forwarded to the desktop.
+.SH OPTIONS
+.TP
+.BI --device " PATH"
+Use an explicit /dev/input/event node, or \fBauto\fR to locate the 06cb:ce7d
+Touchpad interface. The default is \fBauto\fR.
+.TP
+.BI --scroll-scale " N"
+High-resolution scroll units per ABS_MT_POSITION_Y coordinate unit. The default
+is 3.0; accepted range is 0.05 through 50.0.
+.TP
+.B --natural-scroll
+Reverse the conventional scrolling direction.
+.TP
+.B --debug
+Print diagnostic messages.
+.TP
+.B --version
+Print version information.
+.TP
+.B --help
+Show command-line help.
+.SH EXIT
+Press Ctrl-C or send SIGTERM. The daemon releases EVIOCGRAB and destroys its
+virtual devices on orderly shutdown.
+.SH NOTES
+Requires Linux evdev, uinput, and access to the source event node and
+/dev/uinput. The daemon is experimental; keep an external mouse or keyboard
+available during testing.
+.SH SEE ALSO
+.BR evtest (1),
+.BR libinput (1)

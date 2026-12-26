@@ -1,0 +1,10 @@
+# touchd 0.2.0 settings (documentary example; current CLI/systemd unit carries options)
+# Device path can be an explicit /dev/input/eventN or "auto".
+device=auto
+
+# REL_WHEEL_HI_RES units generated per ABS_MT_POSITION_Y coordinate unit.
+# Increase for faster scrolling; decrease for slower scrolling.
+scroll_scale=3.0
+
+# Conventional scrolling is the default. Uncomment for natural scrolling.
+# natural_scroll=true
