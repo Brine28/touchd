@@ -157,9 +157,6 @@ the capability scan. Do not run the manual process and systemd service at the
 same time. Only one process can hold the `EVIOCGRAB` on the physical touchpad.
 
 ## Safety notes
-
-- This is an experimental daemon, not a replacement for libinput. Test it from
-  a terminal and keep an external mouse or keyboard available.
 - Auto-discovery runs at process startup; it does not dynamically switch
   devices while running. If the selected device disappears, touchd exits and
   systemd's `Restart=on-failure` can start it again and repeat discovery.
