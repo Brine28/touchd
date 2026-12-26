@@ -2,13 +2,13 @@
 
 `touchd` is a small C userspace gesture daemon for Linux multitouch touchpads.
 It preserves normal pointer and multitouch behavior while adding a precise
-single-finger scroll strip along the right edge of the touchpad.
+single-finger scroll strip along the left and right edges of the touchpad.
 
 ## What's new in 0.4.0
 
-- Replaces the three-click mode toggle with automatic right-edge gesture
+- Replaces the three-click mode toggle with automatic left and right edge gesture
   detection.
-- A one-finger gesture that starts inside the right-edge strip generates
+- A one-finger gesture that starts inside the edge strips generates
   high-resolution scroll events.
 - A one-finger gesture that starts outside the strip remains normal pointer
   movement.
@@ -19,7 +19,7 @@ single-finger scroll strip along the right edge of the touchpad.
   until all fingers have been lifted.
 - A physical pointer-button press in the edge strip hands the contact back to
   normal pointer handling, so clicking/dragging takes precedence over scroll.
-- Adds `--edge-width-mm` to tune the right-edge strip.
+- Adds `--edge-width-mm` to tune the edge strips.
 
 ## Device detection
 
@@ -51,22 +51,22 @@ locked until all fingers are lifted:
 
 | Gesture | Behavior |
 | --- | --- |
-| One finger starts outside the right-edge strip | Normal pointer movement |
-| One finger starts inside the right-edge strip | Vertical high-resolution scrolling |
+| One finger starts outside the edge strips | Normal pointer movement |
+| One finger starts inside the edge strips | Vertical high-resolution scrolling |
 | A second finger lands during edge scrolling | Hand off all active contacts; normal multitouch passthrough |
 | Two or more fingers | Normal multitouch passthrough, including pinch/zoom |
 | Physical pointer-button press during edge scrolling | Hand off to normal pointer/click handling |
 
-The default edge strip is 12 mm wide. If the device reports an X-axis
+Each edge strip is 12 mm wide by default. If the device reports an X-axis
 resolution, touchd converts millimeters to axis units using that resolution. If
 resolution is unavailable, it estimates the strip as the same fraction of the
-axis range, assuming a 120 mm-wide pad. The strip is clamped to at most half the
+axis range, assuming a 120 mm-wide pad. The strip is clamped to at most a quarter of the
 reported X-axis range.
 
 The gesture type is not changed merely because a finger later crosses the
 edge boundary. This prevents pointer motion from suddenly turning into scroll.
 A gesture that begins in the center remains a pointer gesture; a gesture that
-begins at the right edge remains an edge-scroll gesture unless another finger
+begins at either side edge remains an edge-scroll gesture unless another finger
 or a physical button causes a handoff.
 
 ## Architecture

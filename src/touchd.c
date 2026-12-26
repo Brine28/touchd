@@ -114,7 +114,7 @@ static void usage(FILE *stream, const char *argv0)
         "Options:\n"
         "  --device PATH       evdev node, or 'auto' (default: auto)\n"
         "  --scroll-scale N    high-resolution scroll units per ABS unit (default: %.1f)\n"
-        "  --edge-width-mm N   right-edge scroll zone width in mm (default: %.1f)\n"
+        "  --edge-width-mm N   width of each side scroll zone in mm (default: %.1f)\n"
         "  --natural-scroll    reverse the conventional scroll direction\n"
         "  --debug             print diagnostic messages\n"
         "  --list-devices      list compatible touchpads and exit\n"
@@ -764,10 +764,12 @@ static int forward_pointer_buttons(struct touchd *td,
     return write_events(td->touch_uinput_fd, buttons, n);
 }
 
-static bool is_right_edge_contact(const struct touchd *td,
+static bool is_edge_contact(const struct touchd *td,
                                   const struct mt_slot *slot)
 {
-    return slot != NULL && slot->have_x && slot->x >= td->edge_threshold;
+    return slot != NULL && slot->have_x &&
+           (slot->x >= td->edge_threshold ||
+            slot->x < td->x_info.minimum + td->edge_width_units);
 }
 
 static void reset_scroll_accumulator(struct touchd *td)
@@ -851,7 +853,7 @@ static int process_frame(struct touchd *td, struct input_event *frame, size_t co
         }
 
         /* A click on the edge should remain a normal click/drag interaction. */
-        if (button_pressed || !is_right_edge_contact(td, single)) {
+        if (button_pressed || !is_edge_contact(td, single)) {
             td->gesture_mode = GESTURE_POINTER;
             return write_events(td->touch_uinput_fd, frame, count);
         }
@@ -859,7 +861,7 @@ static int process_frame(struct touchd *td, struct input_event *frame, size_t co
         td->gesture_mode = GESTURE_EDGE_SCROLL;
         reset_scroll_accumulator(td);
         if (td->debug)
-            fprintf(stderr, "touchd: debug: right-edge scroll gesture started\n");
+            fprintf(stderr, "touchd: debug: edge scroll gesture started\n");
         return forward_pointer_buttons(td, frame, count);
 
     case GESTURE_POINTER:
@@ -879,7 +881,7 @@ static int process_frame(struct touchd *td, struct input_event *frame, size_t co
             td->gesture_mode = GESTURE_IDLE;
             reset_scroll_accumulator(td);
             if (td->debug)
-                fprintf(stderr, "touchd: debug: right-edge scroll gesture ended\n");
+                fprintf(stderr, "touchd: debug: edge scroll gesture ended\n");
             if (emit_slot_state(td) < 0)
                 return -1;
             return forward_pointer_buttons(td, frame, count);
@@ -917,7 +919,7 @@ static void restore_gesture_after_resync(struct touchd *td)
     td->gesture_mode = GESTURE_IDLE;
     reset_scroll_accumulator(td);
 
-    if (fingers == 1 && is_right_edge_contact(td, single)) {
+    if (fingers == 1 && is_edge_contact(td, single)) {
         td->gesture_mode = GESTURE_EDGE_SCROLL;
         if (single->have_y) {
             td->scroll_anchor_y = single->y;
@@ -953,7 +955,7 @@ static int configure_edge_zone(struct touchd *td)
         width_units = (double)range * (td->edge_width_mm / 120.0);
     }
 
-    double max_width = (double)range / 2.0;
+    double max_width = (double)range / 4.0;
     if (width_units > max_width)
         width_units = max_width;
     if (width_units < 1.0)
@@ -961,13 +963,13 @@ static int configure_edge_zone(struct touchd *td)
 
     td->edge_width_units = (int)(width_units + 0.5);
     if (td->edge_width_units >= range)
-        td->edge_width_units = range / 2;
+        td->edge_width_units = range / 4;
     td->edge_threshold = td->x_info.maximum - td->edge_width_units + 1;
     if (td->debug) {
         fprintf(stderr,
-                "touchd: debug: right-edge zone x=%d..%d (%d axis units, %.1f mm)\n",
-                td->edge_threshold, td->x_info.maximum,
-                td->edge_width_units, td->edge_width_mm);
+                "touchd: debug: edge zones x=%d..%d and %d..%d (%.1f mm each)\n",
+                td->x_info.minimum, td->x_info.minimum + td->edge_width_units - 1,
+                td->edge_threshold, td->x_info.maximum, td->edge_width_mm);
     }
     return 0;
 }
@@ -1104,7 +1106,7 @@ static int run_daemon(struct touchd *td, const struct options *opts)
         return EXIT_FAILURE;
     }
     if (configure_edge_zone(td) < 0) {
-        log_errno("calculating right-edge scroll zone");
+        log_errno("calculating edge scroll zone");
         cleanup(td, false);
         return EXIT_FAILURE;
     }
@@ -1144,7 +1146,7 @@ static int run_daemon(struct touchd *td, const struct options *opts)
                 detection_score);
     debug_log(td, "physical device grabbed; input events are routed through uinput");
     fprintf(stdout, "touchd: virtual touchpad and scroll wheel created\n");
-    fprintf(stdout, "touchd: right-edge single-finger scrolling enabled (%.1f mm zone)\n",
+    fprintf(stdout, "touchd: left and right edge scrolling enabled (%.1f mm zones)\n",
             td->edge_width_mm);
     fprintf(stdout, "touchd: scroll scale %.2f, natural scrolling %s\n",
             td->scroll_scale, td->natural_scroll ? "enabled" : "disabled");

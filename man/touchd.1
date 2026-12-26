@@ -9,7 +9,7 @@ touchd \- userspace multitouch touchpad gesture daemon
 scans Linux evdev nodes for a compatible multitouch touchpad, creates a
 virtual copy, grabs the physical evdev device, and relays normal pointer and
 multitouch events. A one-finger gesture that starts in a configurable strip at
-the right edge is converted to high-resolution wheel events through a separate
+the left or right edge is converted to high-resolution wheel events through a separate
 virtual input device. Gestures that start elsewhere remain normal pointer
 movement. Multi-finger gestures are passed through, including pinch/zoom.
 .PP
@@ -37,7 +37,7 @@ High-resolution scroll units per ABS_MT_POSITION_Y coordinate unit. The default
 is 3.0; accepted range is 0.05 through 50.0.
 .TP
 .BI --edge-width-mm " N"
-Width of the right-edge scroll strip in millimeters. The default is 12.0 mm;
+Width of each side scroll strip in millimeters. The default is 12.0 mm;
 accepted range is 2 through 30 mm.
 .TP
 .B --natural-scroll
