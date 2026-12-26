@@ -365,6 +365,7 @@ static int list_touchpad_devices(void)
     int best_score = -1;
     unsigned long best_number = ULONG_MAX;
     char best_path[256] = {0};
+    int denied_errno = 0;
 
     puts("touchd: scanning /dev/input/event* for compatible multitouch touchpads");
     while ((entry = readdir(dir)) != NULL) {
@@ -379,8 +380,11 @@ static int list_touchpad_devices(void)
         struct input_id id = {0};
         int score = 0;
         int fd = open_touchpad_device(path, name, sizeof(name), &id, &score);
-        if (fd < 0)
+        if (fd < 0) {
+            if (errno == EACCES || errno == EPERM)
+                denied_errno = errno;
             continue;
+        }
         close(fd);
 
         printf("  candidate: %-24s score=%d id=%04x:%04x bus=%04x  %s\n",
@@ -396,6 +400,11 @@ static int list_touchpad_devices(void)
     }
     closedir(dir);
 
+    if (count == 0 && denied_errno != 0) {
+        fprintf(stderr, "touchd: cannot inspect input devices: %s (try sudo)\n",
+                strerror(denied_errno));
+        return EXIT_FAILURE;
+    }
     if (count == 0) {
         puts("touchd: no compatible touchpads found");
         return EXIT_FAILURE;
