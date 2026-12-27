@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -24,6 +25,11 @@
 #define MAX_FRAME_EVENTS 256
 #define MAX_MT_SLOTS 64
 #define READ_BATCH_EVENTS 64
+/* Scroll amounts are Q32.32 fixed point, in REL_WHEEL_HI_RES units. */
+#define SCROLL_ONE (INT64_C(1) << 32)
+#define TICK_US 4000                /* output pacing: 250 Hz */
+#define MIN_FRAME_US 4000
+#define MAX_FRAME_US 16000          /* bounds the added latency */
 
 #define BITS_PER_LONG (sizeof(unsigned long) * 8U)
 #define NBITS(n) (((n) + BITS_PER_LONG - 1U) / BITS_PER_LONG)
@@ -51,6 +57,7 @@ struct options {
     double scroll_scale;
     double edge_width_mm;
     bool natural_scroll;
+    bool smooth;
     bool debug;
     bool list_devices;
 };
@@ -74,7 +81,13 @@ struct touchd {
     bool scroll_anchor_valid;
     int scroll_anchor_y;
     int scroll_anchor_id;
-    double wheel_remainder;
+    int64_t scroll_pending;     /* Q32.32, not yet written out */
+    int64_t scroll_scale_q;     /* Q32.32 copy of scroll_scale */
+    int ticks_left;
+    int timer_fd;
+    int64_t last_scroll_us;     /* source timestamp of the last movement */
+    int64_t frame_us;           /* source timestamp of the current frame */
+    bool smooth;
     int legacy_wheel_accum;
     double scroll_scale;
     double edge_width_mm;
@@ -116,6 +129,7 @@ static void usage(FILE *stream, const char *argv0)
         "  --scroll-scale N    high-resolution scroll units per ABS unit (default: %.1f)\n"
         "  --edge-width-mm N   width of each side scroll zone in mm (default: %.1f)\n"
         "  --natural-scroll    reverse the conventional scroll direction\n"
+        "  --no-smooth         write each movement at once, without 250 Hz pacing\n"
         "  --debug             print diagnostic messages\n"
         "  --list-devices      list compatible touchpads and exit\n"
         "  --version           print version\n"
@@ -132,6 +146,7 @@ static int parse_options(int argc, char **argv, struct options *opts)
         .scroll_scale = DEFAULT_SCROLL_SCALE,
         .edge_width_mm = DEFAULT_EDGE_WIDTH_MM,
         .natural_scroll = false,
+        .smooth = true,
         .debug = false,
         .list_devices = false,
     };
@@ -157,6 +172,8 @@ static int parse_options(int argc, char **argv, struct options *opts)
                 return -1;
             }
             opts->edge_width_mm = value;
+        } else if (strcmp(argv[i], "--no-smooth") == 0) {
+            opts->smooth = false;
         } else if (strcmp(argv[i], "--natural-scroll") == 0) {
             opts->natural_scroll = true;
         } else if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) {
@@ -739,6 +756,7 @@ static bool is_pointer_button(const struct input_event *ev)
 }
 
 static int emit_scroll(struct touchd *td, int delta_y);
+static int flush_scroll(struct touchd *td);
 
 static bool frame_has_pointer_button_press(const struct input_event *frame, size_t count)
 {
@@ -774,9 +792,11 @@ static bool is_edge_contact(const struct touchd *td,
 
 static void reset_scroll_accumulator(struct touchd *td)
 {
+    /* A write error here will show up again on the next write. */
+    (void)flush_scroll(td);
     td->scroll_anchor_valid = false;
     td->scroll_anchor_id = -1;
-    td->wheel_remainder = 0.0;
+    td->last_scroll_us = 0;
     td->legacy_wheel_accum = 0;
 }
 
@@ -799,27 +819,14 @@ static int process_edge_scroll(struct touchd *td, const struct mt_slot *single)
     return 0;
 }
 
-static int emit_scroll(struct touchd *td, int delta_y)
+static int write_wheel(struct touchd *td, int amount)
 {
-    if (delta_y == 0)
-        return 0;
-    double direction = td->natural_scroll ? 1.0 : -1.0;
-    td->wheel_remainder += direction * (double)delta_y * td->scroll_scale;
-    int amount = (int)td->wheel_remainder;
     if (amount == 0)
         return 0;
-    td->wheel_remainder -= (double)amount;
 
     td->legacy_wheel_accum += amount;
-    int legacy_amount = 0;
-    while (td->legacy_wheel_accum >= 120) {
-        legacy_amount++;
-        td->legacy_wheel_accum -= 120;
-    }
-    while (td->legacy_wheel_accum <= -120) {
-        legacy_amount--;
-        td->legacy_wheel_accum += 120;
-    }
+    int legacy_amount = td->legacy_wheel_accum / 120;
+    td->legacy_wheel_accum %= 120;
 
     struct input_event out[3];
     size_t n = 0;
@@ -827,14 +834,73 @@ static int emit_scroll(struct touchd *td, int delta_y)
         out[n++] = make_event(EV_REL, REL_WHEEL, legacy_amount);
     out[n++] = make_event(EV_REL, REL_WHEEL_HI_RES, amount);
     out[n++] = make_event(EV_SYN, SYN_REPORT, 0);
-    if (write_events(td->wheel_uinput_fd, out, n) < 0)
+    return write_events(td->wheel_uinput_fd, out, n);
+}
+
+/* One-shot timer for the next slice; us == 0 disarms it. */
+static int arm_timer(struct touchd *td, long us)
+{
+    if (td->timer_fd < 0)
+        return 0;
+    struct itimerspec its = { .it_value = { .tv_nsec = us * 1000L } };
+    return timerfd_settime(td->timer_fd, 0, &its, NULL);
+}
+
+/* Write this tick's share. The last tick takes every whole unit left, and
+ * only a fraction below one unit stays behind for the next movement. */
+static int step_scroll(struct touchd *td)
+{
+    if (td->ticks_left <= 0)
+        return 0;
+
+    int64_t whole = td->scroll_pending / SCROLL_ONE;
+    int64_t bias = whole > 0 ? td->ticks_left - 1 : -(td->ticks_left - 1);
+    int64_t slice = whole == 0 ? 0 : (whole + bias) / td->ticks_left;
+
+    td->scroll_pending -= slice * SCROLL_ONE;
+    td->ticks_left--;
+    if (arm_timer(td, td->ticks_left > 0 ? TICK_US : 0) < 0)
         return -1;
-    return 0;
+    return write_wheel(td, (int)slice);
+}
+
+static int flush_scroll(struct touchd *td)
+{
+    if (td->ticks_left <= 0)
+        return 0;
+    td->ticks_left = 1;
+    return step_scroll(td);
+}
+
+static int emit_scroll(struct touchd *td, int delta_y)
+{
+    if (delta_y == 0)
+        return 0;
+
+    int64_t direction = td->natural_scroll ? 1 : -1;
+    td->scroll_pending += direction * (int64_t)delta_y * td->scroll_scale_q;
+
+    /* Spread the movement over one source report interval. */
+    int ticks = 1;
+    if (td->smooth) {
+        int64_t interval = td->frame_us - td->last_scroll_us;
+        if (td->last_scroll_us == 0 || interval > MAX_FRAME_US)
+            interval = 2 * TICK_US;    /* first movement or after a pause */
+        else if (interval < MIN_FRAME_US)
+            interval = MIN_FRAME_US;
+        ticks = (int)((interval + TICK_US / 2) / TICK_US);
+    }
+    td->last_scroll_us = td->frame_us;
+    td->ticks_left = ticks;
+    return step_scroll(td);    /* the first slice goes out immediately */
 }
 
 static int process_frame(struct touchd *td, struct input_event *frame, size_t count)
 {
     bool button_pressed = frame_has_pointer_button_press(frame, count);
+    if (count > 0)
+        td->frame_us = (int64_t)frame[count - 1].input_event_sec * 1000000 +
+                       (int64_t)frame[count - 1].input_event_usec;
 
     for (size_t i = 0; i < count; i++)
         update_touch_state(td, &frame[i]);
@@ -862,6 +928,9 @@ static int process_frame(struct touchd *td, struct input_event *frame, size_t co
         reset_scroll_accumulator(td);
         if (td->debug)
             fprintf(stderr, "touchd: debug: edge scroll gesture started\n");
+        /* Anchor on the touchdown frame so the first movement counts. */
+        if (process_edge_scroll(td, single) < 0)
+            return -1;
         return forward_pointer_buttons(td, frame, count);
 
     case GESTURE_POINTER:
@@ -1049,6 +1118,10 @@ static void cleanup(struct touchd *td, bool grabbed)
 {
     if (td->source_fd >= 0 && grabbed)
         (void)ioctl(td->source_fd, EVIOCGRAB, 0);
+    if (td->timer_fd >= 0) {
+        close(td->timer_fd);
+        td->timer_fd = -1;
+    }
     if (td->wheel_uinput_fd >= 0) {
         (void)ioctl(td->wheel_uinput_fd, UI_DEV_DESTROY);
         close(td->wheel_uinput_fd);
@@ -1070,7 +1143,10 @@ static int run_daemon(struct touchd *td, const struct options *opts)
     td->source_fd = -1;
     td->touch_uinput_fd = -1;
     td->wheel_uinput_fd = -1;
+    td->timer_fd = -1;
+    td->smooth = opts->smooth;
     td->scroll_scale = opts->scroll_scale;
+    td->scroll_scale_q = (int64_t)(opts->scroll_scale * (double)SCROLL_ONE + 0.5);
     td->edge_width_mm = opts->edge_width_mm;
     td->natural_scroll = opts->natural_scroll;
     td->debug = opts->debug;
@@ -1137,6 +1213,12 @@ static int run_daemon(struct touchd *td, const struct options *opts)
         cleanup(td, grabbed);
         return EXIT_FAILURE;
     }
+    td->timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    if (td->timer_fd < 0) {
+        log_errno("creating scroll timer");
+        cleanup(td, grabbed);
+        return EXIT_FAILURE;
+    }
     initialize_gesture_state(td);
 
     fprintf(stdout, "touchd %s: active\n", TOUCHD_VERSION);
@@ -1156,11 +1238,14 @@ static int run_daemon(struct touchd *td, const struct options *opts)
     struct input_event frame[MAX_FRAME_EVENTS];
     size_t frame_count = 0;
     bool dropping = false;
-    struct pollfd pfd = { .fd = td->source_fd, .events = POLLIN };
+    struct pollfd fds[2] = {
+        { .fd = td->source_fd, .events = POLLIN },
+        { .fd = td->timer_fd, .events = POLLIN },
+    };
     int result = EXIT_SUCCESS;
 
     while (g_running) {
-        int pr = poll(&pfd, 1, 250);
+        int pr = poll(fds, 2, 250);
         if (pr < 0) {
             if (errno == EINTR)
                 continue;
@@ -1170,12 +1255,21 @@ static int run_daemon(struct touchd *td, const struct options *opts)
         }
         if (pr == 0)
             continue;
-        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+        if (fds[1].revents & POLLIN) {
+            uint64_t expired = 0;
+            if (read(td->timer_fd, &expired, sizeof(expired)) == (ssize_t)sizeof(expired) &&
+                step_scroll(td) < 0) {
+                log_errno("writing scroll events");
+                result = EXIT_FAILURE;
+                break;
+            }
+        }
+        if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
             fprintf(stderr, "touchd: physical touchpad became unavailable\n");
             result = EXIT_FAILURE;
             break;
         }
-        if (!(pfd.revents & POLLIN))
+        if (!(fds[0].revents & POLLIN))
             continue;
 
         struct input_event batch[READ_BATCH_EVENTS];

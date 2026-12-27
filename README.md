@@ -130,6 +130,7 @@ Scroll tuning:
 sudo ./touchd --scroll-scale 2.0
 sudo ./touchd --scroll-scale 4.0 --natural-scroll
 sudo ./touchd --edge-width-mm 10
+sudo ./touchd --no-smooth    # disable 250 Hz scroll pacing
 ```
 
 `--scroll-scale` accepts values from 0.05 to 50.0. Lower values produce slower
